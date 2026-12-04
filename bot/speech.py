@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,13 +17,34 @@ AUDIO_FORMATS = {
     "application/ogg": "ogg",
     "audio/mpeg": "mp3",
     "audio/webm": "matroska",
+    "video/webm": "matroska",
     "audio/mp4": "mov",
     "audio/m4a": "mov",
     "audio/x-m4a": "mov",
     "video/mp4": "mov",
     "audio/wav": "wav",
+    "audio/x-wav": "wav",
 }
+VOICE_CONTENT_TYPES = frozenset(AUDIO_FORMATS) | {"application/octet-stream"}
 SAMPLE_RATE = 16000
+
+
+def recording_content_type(audio, content_type):
+    # WebViews and proxies sometimes send a generic or alternate MIME type.
+    if audio.startswith(b"OggS"):
+        return "audio/ogg"
+    if audio.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if audio[4:8] == b"ftyp":
+        return "audio/mp4"
+    if audio.startswith(b"RIFF") and audio[8:12] == b"WAVE":
+        return "audio/wav"
+    if audio.startswith(b"ID3"):
+        return "audio/mpeg"
+    declared = content_type.partition(";")[0].strip().lower()
+    if declared not in AUDIO_FORMATS:
+        raise ApiError("Audio", 415)
+    return declared
 
 
 def ffmpeg_path():
@@ -79,6 +101,7 @@ class SpeechRecognition:
             self.local = Model(model_path=local_path)
 
     def transcribe(self, audio, content_type="audio/ogg"):
+        content_type = recording_content_type(audio, content_type)
         if self.local is not None:
             from vosk import KaldiRecognizer
             pcm = convert_recording(audio, content_type, pcm=True)
@@ -92,7 +115,14 @@ class SpeechRecognition:
             segments.append(json.loads(recognizer.FinalResult()).get("text", ""))
             return " ".join(segment for segment in segments if segment).strip()
         if self.model is None:
-            raise ApiError("GigaASR", 503)
+            raise ApiError("SpeechConfig", 503)
         if AUDIO_FORMATS.get(content_type) != "ogg":
             audio = convert_recording(audio, content_type, pcm=False)
-        return self.model.transcribe(audio)
+        # The contest gateway occasionally answers 502/503 for a valid clip; retry once.
+        for attempt in range(2):
+            try:
+                return self.model.transcribe(audio)
+            except ApiError as error:
+                if attempt or (error.status is not None and error.status < 500):
+                    raise
+                time.sleep(min(error.retry_after or 0.8, 2.0))

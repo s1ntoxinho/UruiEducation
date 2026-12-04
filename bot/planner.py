@@ -55,6 +55,18 @@ EVENT_DECISION = re.compile(r"event:(approve|decline):([1-9][0-9]{0,18})")
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 REPEAT_WEEKDAYS = ("понедельникам", "вторникам", "средам", "четвергам", "пятницам", "субботам", "воскресеньям")
 
+# The demonstration sections: two for every day of the week, the diary supplies the lessons.
+DEMO_SECTION_TIMES = ("16:00", "18:00")
+DEMO_SECTIONS = (
+    ("Волейбол", "Плавание"),
+    ("Футбол", "Робототехника"),
+    ("Баскетбол", "Шахматы"),
+    ("Теннис", "Рисование"),
+    ("Волейбол", "Танцы"),
+    ("Футбол", "Плавание"),
+    ("Баскетбол", "Шахматы"),
+)
+
 
 def parse_days(value):
     days = set(WEEKDAYS if value == "ежедневно" else value.split(","))
@@ -100,6 +112,25 @@ class Planner:
         if "requester" not in columns:
             with self.db:
                 self.db.execute("ALTER TABLE event_requests ADD COLUMN requester INTEGER")
+
+    def seed_demo_week(self, child, family):
+        """Fills an empty calendar with the demonstration sections for the week.
+
+        Lessons come from the diary, so only the two daily sections are stored here.
+        """
+        if self.db.execute("SELECT 1 FROM planner_events WHERE child=? LIMIT 1", (child,)).fetchone():
+            return 0
+        today = self.bot.family.now().date()
+        rows = []
+        for offset in range(7):
+            day = (today + timedelta(days=offset)).isoformat()
+            for when, name in zip(DEMO_SECTION_TIMES, DEMO_SECTIONS[offset]):
+                rows.append((child, family, "семья", child, day, when, name))
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO planner_events(child,family,calendar,author,day,clock,title) VALUES (?,?,?,?,?,?,?)",
+                rows)
+        return len(rows)
 
     def run(self, profile, action, argument, *, narrate=False):
         sender = profile["chat_id"]

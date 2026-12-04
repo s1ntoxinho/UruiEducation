@@ -11,7 +11,7 @@ import type { StyleProp, ViewStyle } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Assistant, useStudyChat } from './Assistant';
 import { BrandLogo } from './BrandLogo';
-import { homework, initialDemo, localDay, questions } from './demo';
+import { applyCalendarAction, homework, initialDemo, localDay, questions, withDemoWeek } from './demo';
 import type { DemoState, FamilyTask, HomeworkAssignment, Role, Route, SchoolEvent, StudyReport } from './demo';
 import { actAnnouncement, actRules, demoGrade, getSchoolData, recommendedCalendar, yakutskDay } from './schoolCalendar';
 import type { AcademicCalendar, ActStatus } from './schoolCalendar';
@@ -34,6 +34,7 @@ import { useRefreshableData } from './refreshableData';
 
 const storageKey = 'urui-mobile-demo-v1';
 const entryKey = 'urui-mobile-entry-v1';
+const eventsKey = 'urui-mobile-events-v3';
 const tourKey = (role: Role) => 'urui-mobile-tour-v1-' + role;
 const fetchSchoolCalendar = (signal: AbortSignal) => getSchoolData<AcademicCalendar>('/api/school-calendar', demoGrade, signal);
 const routes: { id: Route; label: string; art: IllustrationKind }[] = [
@@ -346,7 +347,11 @@ function Dashboard() {
   const [links, setLinks] = useState<Record<Role, string>>({ student: '', parent: '' });
   const [data, setData] = useState(initialDemo);
   const token = links[data.role];
-  const { conversation, send, openHomeworkHelp } = useStudyChat(data);
+  const { conversation, send, openHomeworkHelp } = useStudyChat(data, {
+    onSolved: id => setData(current => current.taskCompletions.includes(id)
+      ? current : { ...current, taskCompletions: [...current.taskCompletions, id] }),
+    onCalendarChange: change => setData(current => applyCalendarAction(current, change)),
+  });
   const [ready, setReady] = useState(false);
   const [hasEntered, setHasEntered] = useState(false);
   const [showWelcome, setShowWelcome] = useState(true);
@@ -369,14 +374,16 @@ function Dashboard() {
     let mounted = true;
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    AsyncStorage.multiGet([storageKey, entryKey, tourKey('student'), tourKey('parent')]).then(([[, value], [, entered], [, student], [, parent]]) => {
+    AsyncStorage.multiGet([storageKey, entryKey, tourKey('student'), tourKey('parent'), eventsKey]).then(([[, value], [, entered], [, student], [, parent], [, migrated]]) => {
       if (!mounted) return;
       setHasEntered(Boolean(entered));
       setShowWelcome(!entered);
       setSeenTours({ student: student === 'seen', parent: parent === 'seen' });
       if (value) {
         const restored = JSON.parse(value) as DemoState;
-        setData(restored.giftOffer?.author === 'student' ? { ...restored, giftOffer: undefined } : restored);
+        const next = migrated === 'done' ? restored : withDemoWeek(restored);
+        if (migrated !== 'done') void AsyncStorage.setItem(eventsKey, 'done').catch(() => undefined);
+        setData(next.giftOffer?.author === 'student' ? { ...next, giftOffer: undefined } : next);
       }
     }).catch(() => undefined).finally(() => {
       if (mounted) timer = setTimeout(() => setReady(true), Math.max(0, 420 - (Date.now() - started)));

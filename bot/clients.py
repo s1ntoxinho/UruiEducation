@@ -21,6 +21,10 @@ def configured_lesson_model():
     return os.environ.get("GIGACHAT_LESSON_MODEL", "").strip() or CONTEST_LESSON_MODEL
 
 
+def configured_chat_model():
+    return os.environ.get("GIGACHAT_CHAT_MODEL", "").strip() or configured_lesson_model()
+
+
 class ApiError(Exception):
     def __init__(self, service, status=None, retry_after=0):
         self.service = service

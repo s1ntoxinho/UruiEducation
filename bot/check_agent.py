@@ -5,7 +5,7 @@ from pathlib import Path
 import os
 
 from .__main__ import Bot
-from .clients import GigaChat, configured_gigachat_model, configured_lesson_model
+from .clients import GigaChat, configured_chat_model, configured_gigachat_model, configured_lesson_model
 from .store import Store
 
 
@@ -18,7 +18,8 @@ def main():
     model = GigaChat(key.strip(), configured_gigachat_model())
     print(f"Проверяемая модель — {model.model}.")
     store = Store(":memory:")
-    bot = Bot(None, model, store, lesson_model=GigaChat(key.strip(), configured_lesson_model()))
+    bot = Bot(None, model, store, lesson_model=GigaChat(key.strip(), configured_lesson_model()),
+              chat_model=GigaChat(key.strip(), configured_chat_model()))
     with store.db:
         store.create_parent(100, "Демо")
         store.link_child(101, "Ученик", store.invite(100), 5)

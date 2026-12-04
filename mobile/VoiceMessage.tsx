@@ -11,7 +11,15 @@ import { palette as c } from './theme';
 export type VoiceClip = { uri: string; duration: number };
 const durationLimit = 119;
 const maxBytes = 8 * 1024 * 1024;
-const recordingOptions = { ...RecordingPresets.HIGH_QUALITY, numberOfChannels: 1, bitRate: 64000 };
+const webMime = typeof MediaRecorder === 'undefined' ? undefined
+  : ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/mp4', 'audio/webm']
+    .find(type => MediaRecorder.isTypeSupported(type));
+const recordingOptions = {
+  ...RecordingPresets.HIGH_QUALITY,
+  numberOfChannels: 1,
+  bitRate: 64000,
+  web: { ...RecordingPresets.HIGH_QUALITY.web, mimeType: webMime, bitsPerSecond: 64000 },
+};
 type VoiceStatus = 'idle' | 'starting' | 'recording' | 'stopping' | 'ready' | 'sending';
 
 export function releaseVoice(uri: string) {
@@ -61,17 +69,27 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
     transition('starting');
     setError('');
     try {
-      const permission = await requestRecordingPermissionsAsync();
-      if (!mounted.current) return;
-      if (!permission.granted) {
-        setError('Разрешите доступ к микрофону в настройках браузера или устройства.');
-        transition('idle');
-        return;
-      }
-      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
-      if (!mounted.current) {
-        void setAudioModeAsync({ allowsRecording: false }).catch(() => {});
-        return;
+      if (Platform.OS === 'web') {
+        if (!globalThis.navigator?.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+          setError(miniAppOrigin()
+            ? 'Этот браузер внутри Telegram не предоставляет микрофон.'
+            : 'Запись доступна в браузере с поддержкой микрофона на HTTPS или localhost.');
+          transition('idle');
+          return;
+        }
+      } else {
+        const permission = await requestRecordingPermissionsAsync();
+        if (!mounted.current) return;
+        if (!permission.granted) {
+          setError('Разрешите доступ к микрофону в настройках устройства.');
+          transition('idle');
+          return;
+        }
+        await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+        if (!mounted.current) {
+          void setAudioModeAsync({ allowsRecording: false }).catch(() => {});
+          return;
+        }
       }
       await recorder.prepareToRecordAsync();
       if (!mounted.current) {
@@ -86,10 +104,12 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
       startedAt.current = Date.now();
       transition('recording');
       timer.current = setTimeout(() => { void stop(); }, durationLimit * 1000);
-    } catch {
+    } catch (failure) {
       if (!mounted.current) return;
       void setAudioModeAsync({ allowsRecording: false }).catch(() => {});
-      setError('Микрофон недоступен. Проверьте разрешение и попробуйте снова.');
+      const denied = failure instanceof Error && failure.name === 'NotAllowedError';
+      setError(denied ? 'Доступ к микрофону запрещён. Проверьте разрешение для Telegram или браузера.'
+        : 'Не удалось запустить микрофон. Попробуйте ещё раз.');
       transition('idle');
     }
   }
@@ -134,7 +154,7 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
     setError('');
     const controller = new AbortController();
     upload.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 55000);
+    const timeout = setTimeout(() => controller.abort(), 70000);
     try {
       const text = await transcribeVoice(clip.uri, controller.signal);
       if (!mounted.current) return;
@@ -157,20 +177,28 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
 }
 
 async function transcribeVoice(uri: string, signal: AbortSignal) {
-  const base = miniAppOrigin() || process.env.EXPO_PUBLIC_STUDY_CHAT_URL || (Platform.OS === 'web' ? 'http://127.0.0.1:8765' : '');
+  const origin = miniAppOrigin();
+  const base = origin || process.env.EXPO_PUBLIC_STUDY_CHAT_URL || (Platform.OS === 'web' ? 'http://127.0.0.1:8765' : '');
   if (!base) throw new Error('Для голосовых нужен адрес сервера Уруя.');
+  const telegram = miniAppHeaders();
+  if (origin && !telegram['X-Telegram-Init-Data']) {
+    throw new Error('Откройте Уруй через меню бота в Telegram, чтобы отправить запись.');
+  }
   const blob = Platform.OS === 'web' ? await (await fetch(uri, { signal })).blob() : new File(uri);
   if (!blob.size || blob.size > maxBytes) throw new Error('Запишите голосовое покороче.');
   const response = await fetch(new URL('/api/voice', base).toString(), {
     method: 'POST', signal,
-    headers: { 'Content-Type': blob.type || (Platform.OS === 'web' ? 'audio/webm' : 'audio/mp4'), ...miniAppHeaders() },
-    body: await blob.arrayBuffer(),
+    headers: { 'Content-Type': blob.type || 'application/octet-stream', ...telegram },
+    body: Platform.OS === 'web' ? blob : await blob.arrayBuffer(),
   }).catch(() => { throw new Error('Не удалось связаться с сервером Уруя.'); });
   const result = await response.json().catch(() => ({}));
   if (response.ok && typeof result.text === 'string' && result.text.trim()) return result.text.trim();
   if (result.error === 'telegram_login_required' || result.error === 'telegram_registration_required') {
     throw new Error('Откройте приложение из чата Уруя в Telegram после регистрации.');
   }
+  if (result.error === 'speech_not_configured') throw new Error('На сервере Уруя не настроено распознавание речи.');
+  if (result.error === 'audio_converter_unavailable') throw new Error('Сервер Уруя сейчас не может преобразовать запись.');
+  if (result.error === 'speech_rate_limited') throw new Error('Лимит распознавания исчерпан. Попробуйте отправить запись позже.');
   if (result.error === 'no_speech') throw new Error('Речь не удалось разобрать. Запишите ещё раз или напишите вопрос.');
   if (response.status === 413) throw new Error('Запишите голосовое до двух минут.');
   if (response.status === 415 || response.status === 422) throw new Error('Не удалось прочитать запись. Попробуйте записать снова.');

@@ -15,6 +15,7 @@ import { palette as c, styles as s } from './theme';
 import { TourTarget } from './Tour';
 import { RefreshButton } from './Refresh';
 import { BrandLogo } from './BrandLogo';
+import { Confetti } from './Confetti';
 import { clothingAdvice, temperature, WEATHER_CITY, WEATHER_SOURCE, weatherKind } from './weather';
 import type { useWeather } from './weather';
 
@@ -155,6 +156,7 @@ export function GoalDetails({ data, addGift, removeGift, offerGifts, chooseGift,
   };
   return (
     <View style={x.panel}>
+      {allDone && <Confetti />}
       <TourTarget name="family-prize" style={x.goalDetailsTop}>
         <View style={x.flex}><Text accessibilityRole="header" style={s.h2}>Цель ребёнка</Text><Text style={x.note}>{prizeStatus}</Text></View>
         <ArrivingIllustration kind="gift" size={60} />

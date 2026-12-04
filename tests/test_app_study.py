@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from assistant_server import StudyChatHandler
 from bot.__main__ import Bot
 from bot.calendar_link import SCHEMA as CALENDAR_SCHEMA, issue
+from bot.clients import ApiError
 from bot.store import Store
 
 
@@ -79,11 +80,31 @@ class AppStudyTests(unittest.TestCase):
         self.assertEqual(self.post("/api/quiz", token=token)[0], 502)
         self.assertEqual(self.post("/api/quiz", token="a" * 32)[0], 403)
 
+    def test_name_round_trip_in_demo_context_without_forwarding_it_to_model(self):
+        def ask(messages):
+            body = json.dumps({"messages": [{"role": role, "text": text} for role, text in messages]})
+            return self.post("/api/study-chat", body.encode())
+
+        name = ("user", "Меня зовут Вася")
+        status, intro = ask([name])
+        self.assertEqual((status, intro["source"]), (200, "identity"))
+        history = [name, ("assistant", intro["answer"])]
+        status, response = ask([*history, ("user", "Как меня зовут?")])
+        self.assertEqual((status, response["answer"]), (200, "Тебя зовут Вася."))
+        self.model.complete_messages.assert_not_called()
+        self.model.complete_messages.return_value = {"answer": "Знаменатель показывает число долей."}
+        self.assertEqual(ask([*history, ("user", "Что такое знаменатель?")])[0], 200)
+        self.assertEqual(self.model.complete_messages.call_args.args[1],
+                         [{"role": "user", "content": "Что такое знаменатель?"}])
+
     def test_voice_bridge_forwards_audio_only_in_supported_formats(self):
         self.speech.transcribe.return_value = "Объясни дроби"
         self.assertEqual(self.post("/api/voice", b"recording", "audio/webm"), (200, {"text": "Объясни дроби"}))
         self.speech.transcribe.assert_called_once_with(b"recording", "audio/webm")
         self.assertEqual(self.post("/api/voice", b"text", "text/plain")[0], 415)
+        self.speech.transcribe.side_effect = ApiError("FFmpeg", 503)
+        self.assertEqual(self.post("/api/voice", b"recording", "audio/webm"),
+                         (503, {"error": "audio_converter_unavailable"}))
 
 
 class TelegramVoiceTests(unittest.TestCase):

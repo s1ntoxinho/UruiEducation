@@ -4,14 +4,16 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from datetime import timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlencode
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from bot.__main__ import Bot
 from bot.calendar_link import issue
+from bot.diary import school_today
 from bot.store import Store
 from mini_app_server import INIT_DATA_MAX_AGE, make_server, telegram_user_id
 
@@ -31,8 +33,22 @@ def init_data(user=10, stamp=None):
 
 
 class FakeModel:
-    def complete_messages(self, _prompt, messages, **_kwargs):
-        return {"answer": messages[-1]["content"]}
+    def __init__(self):
+        self.last_messages = []
+        self.last_prompt = ""
+        self.decision = None
+        self.transcribe = Mock(return_value="Проверка речи")
+
+    def complete(self, prompt, context):
+        return self.decision
+
+    def complete_messages(self, prompt, messages, **_kwargs):
+        self.last_prompt = prompt
+        self.last_messages = messages
+        question = messages[-1]["content"]
+        if question.startswith('{"request":'):
+            question = json.loads(question)["request"]
+        return {"answer": question}
 
 
 class MiniAppTest(unittest.TestCase):
@@ -56,21 +72,25 @@ class MiniAppTest(unittest.TestCase):
             db_path = root / "bot.sqlite3"
             store = Store(db_path)
             with closing(store.db) as db, db:
-                Bot(Mock(), Mock(), store)
+                bot = Bot(Mock(), Mock(), store)
                 store.create_parent(10, "Родитель")
                 store.create_parent(11, "Другая семья")
-                store.link_child(12, "Ребёнок", store.invite(10), 5)
+                store.link_child(12, "Ребёнок", store.invite(10), 7)
                 grant = issue(db, 10, 12)
                 child_grant = issue(db, 12, 12)
+                bot.handle_message(10, "Родитель", {"text": "Меня зовут Вася"})
+                bot.handle_message(12, "Ребёнок", {"text": "Запомни: мне проще учиться на примерах"})
 
-            with make_server(("127.0.0.1", 0), TOKEN, web, db_path, FakeModel()) as server:
+            model = FakeModel()
+            with make_server(("127.0.0.1", 0), TOKEN, web, db_path, model) as server:
                 worker = Thread(target=server.serve_forever)
                 worker.start()
                 self.addCleanup(worker.join)
                 try:
                     def request(method, path, data=None, headers=None):
                         with closing(HTTPConnection(*server.server_address, timeout=5)) as client:
-                            client.request(method, path, json.dumps(data) if data is not None else None,
+                            body = json.dumps(data) if isinstance(data, dict) else data
+                            client.request(method, path, body,
                                            {"Content-Type": "application/json", **(headers or {})})
                             response = client.getresponse()
                             return response.status, response.read()
@@ -89,6 +109,56 @@ class MiniAppTest(unittest.TestCase):
                     self.assertEqual(request("POST", "/api/study-chat", messages, unknown)[0], 403)
                     status, result = request("POST", "/api/study-chat", messages, registered)
                     self.assertEqual((status, json.loads(result)), (200, {"answer": "Дроби"}))
+                    name_query = {"messages": [{"role": "user", "text": "Как меня зовут?"}]}
+                    status, result = request("POST", "/api/study-chat", name_query, registered)
+                    self.assertEqual((status, json.loads(result)["answer"]), (200, "Тебя зовут Вася."))
+                    status, result = request("POST", "/api/study-chat", name_query, {"X-Telegram-Init-Data": init_data(user=11)})
+                    self.assertEqual((status, json.loads(result)["answer"]), (200, "Напиши «Меня зовут …», и я запомню имя."))
+                    follow_up = {"messages": [{"role": "user", "text": "А как их складывать?"}]}
+                    self.assertEqual(request("POST", "/api/study-chat", follow_up, registered)[0], 200)
+                    model_data = json.loads(model.last_messages[-1]["content"])
+                    self.assertEqual(model_data["request"], "А как их складывать?")
+                    self.assertIn("Имя пользователя: Вася", model_data["saved_notes"])
+
+                    learner_headers = {"X-Telegram-Init-Data": init_data(user=12)}
+                    self.assertEqual(request("POST", "/api/study-chat", messages, learner_headers)[0], 200)
+                    self.assertIn("7 класс", model.last_prompt)
+                    model_data = json.loads(model.last_messages[-1]["content"])
+                    self.assertEqual(model_data, {"request": "Дроби", "saved_notes": ["мне проще учиться на примерах"]})
+                    calendar = {"messages": [{"role": "user", "text": "Что будем завтра делать?"}],
+                                "calendar": [{"date": "2026-12-05", "time": "11:00",
+                                              "title": "Окружающий мир", "source": "school"}]}
+                    self.assertEqual(request("POST", "/api/study-chat", calendar, learner_headers)[0], 200)
+                    model_data = json.loads(model.last_messages[-1]["content"])
+                    self.assertEqual(model_data["calendar"], calendar["calendar"])
+                    tomorrow = (school_today() + timedelta(days=1)).isoformat()
+                    model.decision = {"action": "add", "title": "Футбол", "date": tomorrow,
+                                      "time": "17:00", "source": "family"}
+                    add_request = {"messages": [{"role": "user", "text": "Добавь футбол завтра в 17:00"}],
+                                   "calendar": calendar["calendar"]}
+                    status, result = request("POST", "/api/study-chat", add_request, learner_headers)
+                    self.assertEqual((status, json.loads(result)["calendarChange"]),
+                                     (200, {"action": "add", "title": "Футбол", "date": tomorrow,
+                                            "time": "17:00", "source": "family"}))
+                    self.assertEqual(request("POST", "/api/study-chat", messages, registered)[0], 200)
+                    self.assertNotIn("мне проще учиться на примерах", str(model.last_messages))
+
+                    clear = {"messages": [{"role": "user", "text": "Очисти память"}]}
+                    self.assertEqual(request("POST", "/api/study-chat", clear, learner_headers)[0], 200)
+                    store = Store(db_path)
+                    with closing(store.db) as db, db:
+                        Bot(Mock(), Mock(), store).handle_message(12, "Ребёнок", {"text": "Что ты запомнил?"})
+                        answer = db.execute("SELECT text FROM outbox WHERE chat_id=12 ORDER BY id DESC LIMIT 1").fetchone()[0]
+                    self.assertIn("Сохранённых заметок пока нет", answer)
+
+                    audio = b"\x00\x00\x00\x18ftypM4A "
+                    audio_headers = {**registered, "Content-Type": "application/octet-stream"}
+                    with patch("bot.speech.convert_recording", return_value=b"OggSnormalized") as converter:
+                        status, result = request("POST", "/api/voice", audio, audio_headers)
+                    self.assertEqual((status, json.loads(result)), (200, {"text": "Проверка речи"}))
+                    converter.assert_called_once_with(audio, "audio/mp4", pcm=False)
+                    model.transcribe.assert_called_once_with(b"OggSnormalized")
+
                     private_query = {"messages": [{"role": "user", "text": "Погода по координатам 62,034; 129,731?"}]}
                     status, result = request("POST", "/api/study-chat", private_query, registered)
                     self.assertEqual((status, json.loads(result)["source"]), (200, "privacy"))

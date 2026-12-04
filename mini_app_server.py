@@ -13,7 +13,10 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 
 from assistant_server import DB_PATH, StudyChatHandler
 from bot.calendar_link import calendar_grant
-from bot.clients import GigaChat, MAX_VOICE_BYTES, configured_gigachat_model, configured_lesson_model
+from bot.clients import (
+    GigaChat, MAX_VOICE_BYTES, configured_chat_model, configured_gigachat_model, configured_lesson_model,
+)
+from bot.dialogue import SCHEMA as DIALOGUE_SCHEMA, ChatMemory
 from bot.speech import SpeechRecognition
 
 
@@ -96,7 +99,23 @@ class MiniAppHandler(StudyChatHandler):
             return self.reject_post(403, "grant_expired")
         except sqlite3.Error:
             return self.reject_post(503, "telegram_profile_unavailable")
+        self.telegram_user = user_id
         return True
+
+    def send_study_reply(self, messages, calendar=()):
+        try:
+            with closing(sqlite3.connect(self.server.db_write_uri, uri=True)) as db, db:
+                db.execute("PRAGMA foreign_keys = ON")
+                profile = db.execute("SELECT role, grade FROM profiles WHERE chat_id=?", (self.telegram_user,)).fetchone()
+                if profile is None:
+                    self.send_json(403, {"error": "telegram_registration_required"})
+                    return
+                reply = self.study_reply(messages, ChatMemory(db, self.telegram_user),
+                                         role=profile[0], grade=profile[1], calendar=calendar)
+        except sqlite3.Error:
+            self.send_json(503, {"error": "telegram_profile_unavailable"})
+            return
+        self.send_json(*reply)
 
     def do_OPTIONS(self):
         self.send_json(405, {"error": "method_not_allowed"})
@@ -137,15 +156,21 @@ class MiniAppHandler(StudyChatHandler):
             self.wfile.write(content)
 
 
-def make_server(address, token, web_root, db_path, model, *, quiz_model=None):
+def make_server(address, token, web_root, db_path, model, *, quiz_model=None, speech=None):
+    db_path = db_path.resolve()
+    write_uri = db_path.as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(write_uri, uri=True)) as db:
+        db.executescript(DIALOGUE_SCHEMA)
+
     server = ThreadingHTTPServer(address, MiniAppHandler)
     server.telegram_secret = hmac.digest(b"WebAppData", token.encode(), "sha256")
     server.web_root = web_root.resolve()
-    server.db_path = db_path.resolve()
-    server.db_uri = server.db_path.as_uri() + "?mode=ro"
+    server.db_path = db_path
+    server.db_uri = db_path.as_uri() + "?mode=ro"
+    server.db_write_uri = write_uri
     server.model = model
     server.quiz_model = quiz_model if quiz_model is not None else model
-    server.speech = SpeechRecognition(model)
+    server.speech = speech if speech is not None else SpeechRecognition(model)
     return server
 
 
@@ -160,11 +185,13 @@ def main():
         raise SystemExit("Соберите веб-версию или задайте URUI_MINI_APP_ROOT.")
     if not db_path.is_file():
         raise SystemExit("Запустите бота с той же базой URUI_DB.")
-    model_name = configured_gigachat_model()
+    model_name = configured_chat_model()
     model = GigaChat(secret, model_name) if secret else None
     quiz_model = GigaChat(secret, configured_lesson_model()) if secret else None
     port = int(os.environ.get("URUI_MINI_APP_PORT", "8791"))
-    with make_server(("127.0.0.1", port), token, web_root, db_path, model, quiz_model=quiz_model) as server:
+    speech = SpeechRecognition(GigaChat(secret, configured_gigachat_model()) if secret else None)
+    with make_server(("127.0.0.1", port), token, web_root, db_path, model,
+                     quiz_model=quiz_model, speech=speech) as server:
         print(f"Уруй Mini App · http://127.0.0.1:{port} · {model_name if model else 'GigaChat не настроен'}", flush=True)
         try:
             server.serve_forever()

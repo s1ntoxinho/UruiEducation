@@ -11,44 +11,62 @@ from bot.calendar_link import calendar_exchange, calendar_grant
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from bot.clients import ApiError, GigaChat, MAX_VOICE_BYTES, configured_gigachat_model, configured_lesson_model
+from bot.clients import (
+    ApiError, GigaChat, MAX_VOICE_BYTES, configured_chat_model, configured_gigachat_model, configured_lesson_model,
+)
 from bot.app_quiz import generate_quiz
+from bot.app_calendar import is_change_request, plan_change
 from bot.diary import DemoDiary, DiaryError, configured_diary, monday, school_today
+from bot.dialogue import MESSAGE_LIMIT, RECENT_TURNS, answer_chat, memory_reply, model_history
 from bot.family import CURRICULUM, topics_from_past_weeks, topics_in_catalog
 from bot.privacy import CITY_ONLY, PRECISE_LOCATION, WEATHER_REQUEST
-from bot.speech import AUDIO_FORMATS, SpeechRecognition
+from bot.speech import VOICE_CONTENT_TYPES, SpeechRecognition
 from school_calendar import act_status, calendar_for_grade
 from weather_service import forecast
 
 
 EXPO_ORIGINS = {"http://localhost:8081", "http://127.0.0.1:8081"}
-MAX_BODY_BYTES = 32_768
+MAX_BODY_BYTES = 65_536
 DB_PATH = Path(__file__).resolve().parent / ".urui" / "bot.sqlite3"
-TUTOR_PROMPT = """
-Ты Уруй, дружелюбный учебный помощник школьника. Отвечай по-русски и подстраивайся
-под уровень 5 класса. Если спрашивают о конкретной задаче, дай подсказку или
-разбери похожий пример и предложи школьнику сделать следующий шаг самому.
-На теоретические вопросы отвечай простым языком. Можно дать обратную связь на
-попытку ученика. Не проси личные данные и не утверждай, что можешь читать школьный
-дневник, менять календарь или выполнять внешние действия. Ответ до 1200 символов.
-Верни только JSON с одним строковым полем answer.
-"""
 
 
 def valid_messages(value):
     if not isinstance(value, dict):
         return None
     messages = value.get("messages")
-    if not isinstance(messages, list) or not 1 <= len(messages) <= 9 or len(messages) % 2 != 1:
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 2 * RECENT_TURNS + 1 or len(messages) % 2 != 1:
         return None
     previous_roles = ("user", "assistant")
     for index, message in enumerate(messages):
         if not isinstance(message, dict) or message.get("role") != previous_roles[index % 2]:
             return None
         text = message.get("text")
-        if not isinstance(text, str) or not text.strip() or len(text) > 1600:
+        if not isinstance(text, str) or not text.strip() or len(text) > MESSAGE_LIMIT:
             return None
     return [{"role": message["role"], "content": message["text"]} for message in messages]
+
+
+CALENDAR_LIMIT = 80
+
+
+def valid_calendar(value):
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > CALENDAR_LIMIT:
+        raise ValueError()
+    events = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError()
+        date, time, title, source = (item.get(key) for key in ("date", "time", "title", "source"))
+        if not isinstance(date, str) or len(date) != 10 or date[4] != "-" or date[7] != "-" \
+                or not (date[:4] + date[5:7] + date[8:]).isdigit():
+            raise ValueError()
+        if not isinstance(time, str) or len(time) > 5 or not isinstance(title, str) \
+                or not title.strip() or len(title) > 120 or source not in ("school", "family"):
+            raise ValueError()
+        events.append({"date": date, "time": time, "title": title.strip(), "source": source})
+    return events
 
 
 class StudyChatHandler(BaseHTTPRequestHandler):
@@ -131,8 +149,15 @@ class StudyChatHandler(BaseHTTPRequestHandler):
         try:
             text = self.server.speech.transcribe(audio, content_type)
         except ApiError as error:
+            logging.warning("Распознавание речи: %s · формат %s", error, content_type)
             if error.service == "Audio":
                 self.send_json(error.status, {"error": "invalid_recording"})
+            elif error.service == "FFmpeg":
+                self.send_json(503, {"error": "audio_converter_unavailable"})
+            elif error.service == "SpeechConfig":
+                self.send_json(503, {"error": "speech_not_configured"})
+            elif error.status == 429:
+                self.send_json(429, {"error": "speech_rate_limited"})
             else:
                 self.send_json(503, {"error": "speech_unavailable"})
             return
@@ -188,7 +213,7 @@ class StudyChatHandler(BaseHTTPRequestHandler):
             return
         voice = self.path == "/api/voice"
         content_type = self.headers.get_content_type()
-        if content_type not in (AUDIO_FORMATS if voice else {"application/json"}):
+        if content_type not in (VOICE_CONTENT_TYPES if voice else {"application/json"}):
             self.send_json(415, {"error": "unsupported_format"})
             return
         try:
@@ -219,39 +244,59 @@ class StudyChatHandler(BaseHTTPRequestHandler):
                 self.calendar_request(data)
                 return
             messages = valid_messages(data)
+            calendar = valid_calendar(data.get("calendar")) if isinstance(data, dict) else []
         except (OSError, ValueError):
             messages = None
         if messages is None:
             self.send_json(400, {"error": "invalid_messages"})
             return
-        if WEATHER_REQUEST.search(messages[-1]["content"]) and any(
+        self.send_study_reply(messages, calendar)
+
+    def send_study_reply(self, messages, calendar=()):
+        self.send_json(*self.study_reply(messages, calendar=calendar))
+
+    def study_reply(self, messages, memory=None, *, role="child", grade=None, calendar=()):
+        question = messages[-1]["content"]
+        if WEATHER_REQUEST.search(question) and any(
             PRECISE_LOCATION.search(message["content"]) for message in messages
         ):
-            self.send_json(200, {"answer": CITY_ONLY, "source": "privacy"})
-            return
+            return 200, {"answer": CITY_ONLY, "source": "privacy"}
+
+        reply = memory_reply(question, memory, messages[:-1])
+        if reply is not None:
+            return 200, {"answer": reply, "source": "identity"}
+
         if self.server.model is None:
-            self.send_json(503, {"error": "not_configured"})
-            return
+            return 503, {"error": "not_configured"}
+        history = memory.messages(question) if memory is not None else model_history(messages[:-1])
+        if WEATHER_REQUEST.search(question) and any(PRECISE_LOCATION.search(turn["content"]) for turn in history):
+            return 200, {"answer": CITY_ONLY, "source": "privacy"}
+        if calendar and is_change_request(question):
+            planned = plan_change(self.server.model, question, calendar, school_today())
+            if planned is not None:
+                answer, change = planned
+                if memory is not None:
+                    memory.record(question, answer)
+                return 200, {"answer": answer, "calendarChange": change}
         try:
-            result = self.server.model.complete_messages(TUTOR_PROMPT, messages, max_tokens=650)
-            answer = result.get("answer") if isinstance(result, dict) else None
-            if not isinstance(answer, str) or not answer.strip() or len(answer) > 1600:
-                raise ApiError("GigaChat")
+            notes = memory.facts() if memory is not None else ()
+            answer = answer_chat(self.server.model, [*history, messages[-1]], role=role, grade=grade,
+                                 notes=notes, calendar=calendar)
         except ApiError as error:
-            status = 429 if error.status == 429 else 502
             logging.warning("Учебный чат: %s", error)
-            self.send_json(status, {"error": "provider_unavailable"})
-            return
-        self.send_json(200, {"answer": answer.strip()})
+            return (429 if error.status == 429 else 502), {"error": "provider_unavailable"}
+        if memory is not None:
+            memory.record(question, answer)
+        return 200, {"answer": answer}
 
 
 def main():
     key = (os.environ.get("TEAM_KEY") or os.environ.get("GIGACHAT_API_KEY") or "").strip()
-    model_name = configured_gigachat_model()
+    model_name = configured_chat_model()
     with ThreadingHTTPServer(("127.0.0.1", 8765), StudyChatHandler) as server:
         server.model = GigaChat(key, model_name) if key else None
         server.quiz_model = GigaChat(key, configured_lesson_model()) if key else None
-        server.speech = SpeechRecognition(server.model)
+        server.speech = SpeechRecognition(GigaChat(key, configured_gigachat_model()) if key else None)
         print("Учебный чат: http://127.0.0.1:8765", flush=True)
         print("Режим: " + (model_name if key else "встроенные подсказки в приложении"), flush=True)
         try:

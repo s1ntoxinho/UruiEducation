@@ -4,6 +4,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .dialogue import SCHEMA as DIALOGUE_SCHEMA
 from .family_store import FamilyStore
 
 
@@ -100,7 +101,7 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + DIALOGUE_SCHEMA)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             columns = {row["name"] for row in self.db.execute("PRAGMA table_info(outbox)")}

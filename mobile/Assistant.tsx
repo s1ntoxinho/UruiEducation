@@ -7,13 +7,14 @@ import { Text, TextInput } from './Typography';
 import { foxWelcome } from './Experience';
 import { ArrivingIllustration, Illustration } from './Illustration';
 import { MotionPressable, Reveal, useIllustrationEntrance } from './motion';
-import type { DemoState, HomeworkAssignment, Role, Route } from './demo';
+import type { CalendarAction, DemoState, HomeworkAssignment, Role, Route } from './demo';
 import { getTutorReply, homeworkHelp } from './studyChat';
 import type { TutorReply } from './studyChat';
 import { palette as c, styles as s } from './theme';
 import { TourTarget } from './Tour';
 import { RefreshScrollView } from './Refresh';
 import { releaseVoice, useVoiceRecorder, VoiceControls, VoicePlayback } from './VoiceMessage';
+import { miniAppOrigin, openBotChat } from './telegramMiniApp';
 import type { VoiceClip } from './VoiceMessage';
 
 const fox = require('./assets/urui-fox.png');
@@ -28,11 +29,19 @@ const prompts = [
 type ChatTurn = { id: number; question: string; reply: TutorReply | null; voice?: VoiceClip };
 type Conversation = ChatTurn[];
 
-export function useStudyChat(data: DemoState) {
+type StudyHandlers = {
+  /** The child finished working through an assignment with the assistant. */
+  onSolved?: (id: HomeworkAssignment['id']) => void;
+  /** The assistant asked to add, move or cancel an event in the app calendar. */
+  onCalendarChange?: (change: CalendarAction) => void;
+};
+
+export function useStudyChat(data: DemoState, handlers: StudyHandlers = {}) {
   const [chats, setChats] = useState<Record<Role, Conversation>>({ student: [], parent: [] });
   const activeRequests = useRef(new Set<Role>());
   const nextId = useRef(0);
   const recordings = useRef(new Set<string>());
+  const pendingHelp = useRef<HomeworkAssignment['id'] | null>(null);
   useEffect(() => {
     const entries = recordings.current;
     return () => { entries.forEach(releaseVoice); entries.clear(); };
@@ -47,6 +56,7 @@ export function useStudyChat(data: DemoState) {
   function openHomeworkHelp(assignment: HomeworkAssignment) {
     if (data.role !== 'student') return;
     const { question, reply } = homeworkHelp(assignment);
+    pendingHelp.current = assignment.id;
     append(data.role, question, reply);
   }
 
@@ -71,6 +81,12 @@ export function useStudyChat(data: DemoState) {
       activeRequests.current.delete(role);
     }
     setChats(current => ({ ...current, [role]: current[role].map(turn => turn.id === id ? { ...turn, reply } : turn) }));
+    if (reply.calendarChange) handlers.onCalendarChange?.(reply.calendarChange);
+    const solved = pendingHelp.current;
+    if (solved) {
+      pendingHelp.current = null;
+      handlers.onSolved?.(solved);
+    }
   }
 
   return { conversation: chats[data.role], send, openHomeworkHelp };
@@ -100,7 +116,7 @@ function StudyMessage({ turn, go }: { turn: ChatTurn; go: (route: Route) => void
     );
   }
   const { action } = reply;
-  const source = reply.source === 'gigachat' ? 'GigaChat' : reply.source === 'planner' ? 'Твой план' : 'Встроенная подсказка';
+  const source = { gigachat: 'GigaChat', planner: 'Твой план', identity: 'Память чата', demo: 'Встроенная подсказка' }[reply.source];
   return (
     <Reveal style={a.turn}>
       <UserMessage text={turn.question} voice={turn.voice} />
@@ -179,7 +195,12 @@ export function Assistant({ compact, conversation, send, go, onRefresh, refreshE
           {voice.status === 'idle' && <TextInput value={draft} onChangeText={setDraft} maxLength={420} style={a.input}
             accessibilityLabel="Сообщение для Уруя" placeholder="Напиши свой вопрос…"
             placeholderTextColor={c.secondary} returnKeyType="send" onSubmitEditing={submit} />}
-          {voice.error && <Text accessibilityLiveRegion="polite" style={a.voiceError}>{voice.error}</Text>}
+          {voice.error && <>
+            <Text accessibilityLiveRegion="polite" style={a.voiceError}>{voice.error}</Text>
+            {!!miniAppOrigin() && <MotionPressable accessibilityRole="button" onPress={openBotChat} style={a.voiceFallback}>
+              <Text style={a.replyActionText}>Отправить голосовое в чат бота</Text>
+            </MotionPressable>}
+          </>}
           <View style={a.composerFoot}>
             <VoiceControls voice={voice} disabled={pending} />
             {voice.status === 'idle' && <MotionPressable accessibilityRole="button" accessibilityLabel="Отправить сообщение" onPress={submit} disabled={!canSend}
@@ -227,6 +248,7 @@ const a = StyleSheet.create({
   userText: { color: c.surface, fontSize: 15, lineHeight: 21 },
   transcriptText: { color: '#EEF5FF', fontSize: 13, lineHeight: 19, marginTop: 4 },
   voiceError: { color: '#8F2944', fontSize: 12, lineHeight: 16, paddingHorizontal: 8, paddingBottom: 4 },
+  voiceFallback: { paddingHorizontal: 8, minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start' },
   replyLine: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },
   reply: { maxWidth: '84%', alignSelf: 'flex-start', gap: 7, borderWidth: 1, borderColor: c.line, minWidth: 108,
     borderRadius: 20, borderTopLeftRadius: 6, backgroundColor: c.surface, paddingVertical: 11, paddingHorizontal: 13 },

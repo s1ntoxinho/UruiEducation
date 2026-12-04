@@ -9,7 +9,11 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-from .clients import ApiError, GigaChat, MAX_VOICE_BYTES, Telegram, configured_gigachat_model, configured_lesson_model
+from .clients import (
+    ApiError, GigaChat, MAX_VOICE_BYTES, Telegram, configured_chat_model, configured_gigachat_model,
+    configured_lesson_model,
+)
+from .dialogue import ChatMemory
 from .speech import MAX_VOICE_SECONDS, SpeechRecognition
 from .diary import DemoDiary, DiaryError, SCHOOL_TZ, configured_diary, monday
 from .diary_commands import DIARY_COMMANDS, diary_intent, diary_messages, diary_text
@@ -25,7 +29,7 @@ from .school import SchoolWorkflow
 from .store import Store
 from .tutor import Tutor
 from .planner import EVENT_DECISION, Planner, TOOLS
-from .intent import dispatch
+from .intent import dispatch, handle_memory
 
 
 CHILD_HELP = (
@@ -126,12 +130,13 @@ def failure_message(error):
 
 
 class Bot:
-    def __init__(self, telegram, model, store, diary=None, username=None, transcriber=None, *, lesson_model=None):
+    def __init__(self, telegram, model, store, diary=None, username=None, transcriber=None, *, lesson_model=None, chat_model=None):
         self.telegram = telegram
         self.username = bot_handle(username)
         self.model = model
         self.transcriber = transcriber
         self.tutor = Tutor(lesson_model or model)
+        self.chat_model = chat_model or lesson_model or model
         self.store = store
         self.diary = diary if diary is not None else DemoDiary()
         if self.diary.live:
@@ -278,6 +283,8 @@ class Bot:
                     self.store.enqueue(chat_id, "Введи класс числом от 1 до 11. Например, 5.")
             else:
                 self.store.enqueue(chat_id, WELCOME, reply_markup=WELCOME_KEYS)
+        elif handle_memory(self, profile, text):
+            return
         elif self.family.receive_gift_entry(profile, text):
             return
         elif self.planner.continue_move(profile, text):
@@ -308,6 +315,7 @@ class Bot:
         if command in ("/start", "/help"):
             help_text = WELCOME if profile is None else PARENT_HELP if profile["role"] == "parent" else CHILD_HELP
             if profile:
+                help_text += "\nПамять чата: «Запомни: показывай на примерах», «Что ты запомнил?», «Очисти память»."
                 help_text += "\n/today · /weather · /city · /events · /shopping · /purchase_confirm · /alarm · /morning 07:00\n/event · /move · /remove_event · /approve · /deadline · /repeat · /series · /link_calendar"
                 self.store.db.execute("DELETE FROM planner_clarification WHERE sender=?", (chat_id,))
             self.store.enqueue(chat_id, help_text, reply_markup=WELCOME_KEYS if profile is None else GUIDE_KEYS)
@@ -523,6 +531,7 @@ class Bot:
         if parent_id is None:
             self.store.enqueue(chat_id, "Код недействителен. Попроси родителя получить новый через /invite.")
             return
+        self.planner.seed_demo_week(chat_id, parent_id)
         self.store.enqueue(chat_id, "Аккаунт связан с родителем. Начни с «Объясни дроби» или открой задачи через /tasks.", reply_markup=GUIDE_KEYS)
         self.store.enqueue(parent_id, f"{first_name} теперь в семье. Откройте /family для плана и поручений, а /reports для отчётов.", reply_markup=GUIDE_KEYS)
 
@@ -543,11 +552,13 @@ class Bot:
             self.ask_question(chat_id, current)
             return
 
+        memory = ChatMemory(self.store.db, chat_id)
         lesson = self.tutor.start(text, profile["grade"], explicit, count=count)
         if lesson is None:
             self.store.enqueue(chat_id, "Сейчас я помогу с учебной темой. Напиши, например, «Объясни дроби».")
             return
         self.store.save_lesson(chat_id, lesson)
+        memory.record(text, lesson["explanation"])
         self.store.enqueue(chat_id, lesson["explanation"])
         self.ask_question(chat_id, lesson)
 
@@ -871,7 +882,9 @@ def main():
     lesson_model = configured_lesson_model()
     default_path = Path(__file__).resolve().parent.parent / ".urui" / "bot.sqlite3"
     store = Store(os.environ.get("URUI_DB", default_path))
-    logging.info("Уруй стартует. GigaChat: %s. Учебные проверки: %s. Дневник: %s.", model, lesson_model, diary.label)
+    chat_model = configured_chat_model()
+    logging.info("Уруй стартует. Диспетчер: %s. Чат: %s. Учебные проверки: %s. Дневник: %s.",
+                 model, chat_model, lesson_model, diary.label)
     try:
         telegram = Telegram(token)
         username = bot_handle(os.environ.get("URUI_TELEGRAM_BOT_USERNAME", ""))
@@ -883,7 +896,7 @@ def main():
         gigachat = GigaChat(team_key, model)
         speech = SpeechRecognition(gigachat)
         Bot(telegram, gigachat, store, diary=diary, username=username, transcriber=speech.transcribe,
-            lesson_model=GigaChat(team_key, lesson_model)).run()
+            lesson_model=GigaChat(team_key, lesson_model), chat_model=GigaChat(team_key, chat_model)).run()
     except KeyboardInterrupt:
         logging.info("Бот остановлен.")
     finally:

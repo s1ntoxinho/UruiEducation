@@ -31,6 +31,24 @@ class PlannerTests(unittest.TestCase):
     def messages(self, who):
         return "\n".join(r[0] for r in self.store.db.execute("SELECT text FROM outbox WHERE chat_id=? ORDER BY id",(who,)))
 
+    def test_child_calendar_is_filled_with_the_demo_week(self):
+        self.bot.register_child(300, "Новый", f"{self.store.invite(100)} 5")
+        rows = self.store.db.execute(
+            "SELECT day,clock,calendar,title FROM planner_events WHERE child=300 ORDER BY day,clock").fetchall()
+        self.assertEqual(len(rows), 14)
+        self.assertEqual(rows[0][:3], (self.now.date().isoformat(), "16:00", "семья"))
+        self.assertEqual({row[2] for row in rows}, {"семья"})
+        self.bot.planner.seed_demo_week(300, 100)
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM planner_events WHERE child=300").fetchone()[0], 14)
+
+    def test_schedule_command_shows_the_week(self):
+        self.bot.register_child(300, "Новый", f"{self.store.invite(100)} 5")
+        self.send(300, "/schedule")
+        answer = self.messages(300)
+        self.assertIn("Волейбол", answer)
+        self.assertIn("Плавание", answer)
+        self.assertIn("Расписание", answer)
+
     def test_calendars_and_guarded_parent_changes(self):
         self.send(101,"/event школа 2026-12-04 10:00 Теннис")
         self.send(100,"/event семья 2026-12-04 09:00 Завтрак")
@@ -211,6 +229,37 @@ class PlannerTests(unittest.TestCase):
         self.bot.planner.tick()
         self.assertEqual(self.messages(101).count("Доброе утро"), 1)
         self.assertEqual(self.messages(100).count("Доброе утро"), 2)
+
+    def test_name_is_remembered_for_the_sender_without_the_router(self):
+        self.bot.model.complete.return_value = {"tool": "get_shopping_list", "argument": ""}
+        self.send(101, "Меня зовут Вася")
+        self.send(101, "Как меня зовут?")
+        self.send(201, "Как меня зовут?")
+        self.assertIn("Тебя зовут Вася.", self.messages(101))
+        self.assertNotIn("Вася", self.messages(201))
+        self.assertEqual(self.store.profile(101)["first_name"], "Ребёнок")
+        self.bot.model.complete.assert_not_called()
+
+    def test_extraneous_shopping_tool_answers_with_recent_dialogue(self):
+        self.bot.model.complete.side_effect = [
+            {"tool": "chat", "argument": "Ответ от диспетчера."},
+            {"tool": "get_shopping_list", "argument": ""},
+        ]
+        self.bot.chat_model = Mock()
+        self.bot.chat_model.complete_messages.side_effect = [
+            {"answer": "Поговорим о космосе."}, {"answer": "Мы говорили о космосе."},
+        ]
+        self.send(101, "Поговорим о космосе")
+        self.send(101, "О чём мы только что говорили?")
+        history = self.bot.model.complete.call_args.args[1]["recent_dialogue"]
+        self.assertEqual(history[-1]["content"], "Поговорим о космосе.")
+        self.bot.model.complete_messages.assert_not_called()
+        prompt, messages = self.bot.chat_model.complete_messages.call_args.args
+        self.assertIn("5 класс", prompt)
+        self.assertEqual(messages, [*history, {"role": "user", "content": "О чём мы только что говорили?"}])
+        self.assertNotIn("Ответ от диспетчера.", self.messages(101))
+        self.assertIn("Мы говорили о космосе.", self.messages(101))
+        self.assertNotIn("Список покупок", self.messages(101))
 
     def test_shopping_roles_model_quota_and_clarification(self):
         self.bot.model.complete.side_effect = [
