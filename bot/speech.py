@@ -60,11 +60,12 @@ def ffmpeg_path():
         raise ApiError("FFmpeg", 503) from None
 
 
-def convert_recording(audio, content_type, *, pcm):
+def convert_recording(audio, content_type, *, pcm, normalize=False):
     input_format = AUDIO_FORMATS.get(content_type)
     if input_format is None:
         raise ApiError("Audio", 415)
     output = ["-f", "s16le"] if pcm else ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"]
+    filters = ["-af", "highpass=f=70,dynaudnorm=f=150:g=7:m=6:p=0.8"] if normalize else []
     try:
         # Native M4A recordings can place their index after the audio and require a seekable input.
         with (TemporaryDirectory() if input_format == "mov" else nullcontext()) as directory:
@@ -78,7 +79,7 @@ def convert_recording(audio, content_type, *, pcm):
                 ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-f", input_format, *source,
                 "-map", "0:a:0", "-t", str(MAX_VOICE_SECONDS + 1), "-ac", "1", "-ar", str(SAMPLE_RATE),
-                *output, "pipe:1",
+                *filters, *output, "pipe:1",
             ], input=None if directory else audio, capture_output=True, check=True, timeout=15)
     except FileNotFoundError:
         raise ApiError("FFmpeg", 503) from None
@@ -90,8 +91,9 @@ def convert_recording(audio, content_type, *, pcm):
 
 
 class SpeechRecognition:
-    def __init__(self, model):
+    def __init__(self, model, *, retry_empty=False):
         self.model = model
+        self.retry_empty = retry_empty
         self.local = None
         if local_path := os.environ.get("URUI_VOSK_MODEL"):
             from vosk import Model, SetLogLevel
@@ -116,13 +118,18 @@ class SpeechRecognition:
             return " ".join(segment for segment in segments if segment).strip()
         if self.model is None:
             raise ApiError("SpeechConfig", 503)
+        original = audio
         if AUDIO_FORMATS.get(content_type) != "ogg":
             audio = convert_recording(audio, content_type, pcm=False)
-        # The contest gateway occasionally answers 502/503 for a valid clip; retry once.
+        # Browser audio may need more gain even if the gateway accepted its format.
         for attempt in range(2):
             try:
-                return self.model.transcribe(audio)
+                text = self.model.transcribe(audio)
             except ApiError as error:
                 if attempt or (error.status is not None and error.status < 500):
                     raise
                 time.sleep(min(error.retry_after or 0.8, 2.0))
+            else:
+                if text or attempt or not self.retry_empty:
+                    return text
+                audio = convert_recording(original, content_type, pcm=False, normalize=True)

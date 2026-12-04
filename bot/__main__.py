@@ -10,7 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .clients import (
-    ApiError, GigaChat, MAX_VOICE_BYTES, Telegram, configured_chat_model, configured_gigachat_model,
+    ApiError, GigaChat, MAX_VOICE_BYTES, Telegram, configured_chat_client, configured_chat_model, configured_gigachat_model,
     configured_lesson_model,
 )
 from .dialogue import ChatMemory
@@ -896,7 +896,7 @@ def main():
         gigachat = GigaChat(team_key, model)
         speech = SpeechRecognition(gigachat)
         Bot(telegram, gigachat, store, diary=diary, username=username, transcriber=speech.transcribe,
-            lesson_model=GigaChat(team_key, lesson_model), chat_model=GigaChat(team_key, chat_model)).run()
+            lesson_model=GigaChat(team_key, lesson_model), chat_model=configured_chat_client(team_key)).run()
     except KeyboardInterrupt:
         logging.info("Бот остановлен.")
     finally:

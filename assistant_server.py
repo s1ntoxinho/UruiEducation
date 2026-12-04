@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from contextlib import closing
@@ -12,7 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from bot.clients import (
-    ApiError, GigaChat, MAX_VOICE_BYTES, configured_chat_model, configured_gigachat_model, configured_lesson_model,
+    ApiError, GigaChat, MAX_VOICE_BYTES, configured_chat_client, configured_chat_model, configured_gigachat_model,
+    configured_lesson_model,
 )
 from bot.app_quiz import generate_quiz
 from bot.app_calendar import is_change_request, plan_change
@@ -28,6 +30,7 @@ from weather_service import forecast
 EXPO_ORIGINS = {"http://localhost:8081", "http://127.0.0.1:8081"}
 MAX_BODY_BYTES = 65_536
 DB_PATH = Path(__file__).resolve().parent / ".urui" / "bot.sqlite3"
+CALENDAR_QUESTION = re.compile(r"календар|расписан|план на |\bчто\b.{0,24}\b(?:сегодня|завтра|послезавтра)\b", re.I)
 
 
 def valid_messages(value):
@@ -162,6 +165,7 @@ class StudyChatHandler(BaseHTTPRequestHandler):
                 self.send_json(503, {"error": "speech_unavailable"})
             return
         if not text:
+            logging.warning("Распознавание речи: пустой результат · формат %s · %s байт", content_type, len(audio))
             self.send_json(422, {"error": "no_speech"})
             return
         self.send_json(200, {"text": text[:1600]})
@@ -271,20 +275,26 @@ class StudyChatHandler(BaseHTTPRequestHandler):
         history = memory.messages(question) if memory is not None else model_history(messages[:-1])
         if WEATHER_REQUEST.search(question) and any(PRECISE_LOCATION.search(turn["content"]) for turn in history):
             return 200, {"answer": CITY_ONLY, "source": "privacy"}
-        if calendar and is_change_request(question):
-            planned = plan_change(self.server.model, question, calendar, school_today())
-            if planned is not None:
-                answer, change = planned
-                if memory is not None:
-                    memory.record(question, answer)
-                return 200, {"answer": answer, "calendarChange": change}
         try:
+            if calendar and is_change_request(question):
+                planned = plan_change(self.server.model, question, calendar, school_today())
+                if planned is not None:
+                    answer, change = planned
+                    if memory is not None:
+                        memory.record(question, answer)
+                    return 200, {"answer": answer, "calendarChange": change}
             notes = memory.facts() if memory is not None else ()
+            query = question.casefold()
+            relevant_calendar = calendar if CALENDAR_QUESTION.search(question) or any(
+                event["title"].casefold() in query for event in calendar
+            ) else ()
             answer = answer_chat(self.server.model, [*history, messages[-1]], role=role, grade=grade,
-                                 notes=notes, calendar=calendar)
+                                 notes=notes, calendar=relevant_calendar)
         except ApiError as error:
-            logging.warning("Учебный чат: %s", error)
-            return (429 if error.status == 429 else 502), {"error": "provider_unavailable"}
+            logging.warning("Учебный чат: %s%s", error, f" · {error.reason}" if error.reason else "")
+            if error.status == 429:
+                return 429, {"error": "provider_rate_limited"}
+            return 502, {"error": "provider_unavailable"}
         if memory is not None:
             memory.record(question, answer)
         return 200, {"answer": answer}
@@ -294,9 +304,9 @@ def main():
     key = (os.environ.get("TEAM_KEY") or os.environ.get("GIGACHAT_API_KEY") or "").strip()
     model_name = configured_chat_model()
     with ThreadingHTTPServer(("127.0.0.1", 8765), StudyChatHandler) as server:
-        server.model = GigaChat(key, model_name) if key else None
+        server.model = configured_chat_client(key) if key else None
         server.quiz_model = GigaChat(key, configured_lesson_model()) if key else None
-        server.speech = SpeechRecognition(GigaChat(key, configured_gigachat_model()) if key else None)
+        server.speech = SpeechRecognition(GigaChat(key, configured_gigachat_model()) if key else None, retry_empty=True)
         print("Учебный чат: http://127.0.0.1:8765", flush=True)
         print("Режим: " + (model_name if key else "встроенные подсказки в приложении"), flush=True)
         try:

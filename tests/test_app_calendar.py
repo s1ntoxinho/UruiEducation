@@ -74,9 +74,10 @@ class PlanChangeTest(unittest.TestCase):
             with self.subTest(decision=decision):
                 self.assertIsNone(plan_change(FakeModel(decision), "Добавь футбол завтра", EVENTS, TODAY))
 
-    def test_provider_failure_is_silent(self):
+    def test_provider_failure_reaches_the_request_handler(self):
         model = FakeModel(error=ApiError("GigaChat", 502))
-        self.assertIsNone(plan_change(model, "Добавь футбол завтра в 17:00", EVENTS, TODAY))
+        with self.assertRaises(ApiError):
+            plan_change(model, "Добавь футбол завтра в 17:00", EVENTS, TODAY)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ MAX_VOICE_BYTES = 8 * 1024 * 1024
 CONTEST_API_BASE = "https://contest.ctai.dev/v1"
 CONTEST_GIGACHAT_MODEL = "ai-sage/GigaChat3-10B-A1.8B"
 CONTEST_LESSON_MODEL = "GigaChat/GigaChat-4-708B-A41"
+CONTEST_CHAT_MODEL = "GigaChat/GigaChat-4-37B-A3"
 
 
 def configured_gigachat_model():
@@ -22,14 +23,21 @@ def configured_lesson_model():
 
 
 def configured_chat_model():
-    return os.environ.get("GIGACHAT_CHAT_MODEL", "").strip() or configured_lesson_model()
+    return os.environ.get("GIGACHAT_CHAT_MODEL", "").strip() or CONTEST_CHAT_MODEL
+
+
+def configured_chat_client(key):
+    primary = configured_chat_model()
+    reserve = CONTEST_GIGACHAT_MODEL if primary != CONTEST_GIGACHAT_MODEL else CONTEST_CHAT_MODEL
+    return GigaChat(key, primary, fallback_model=reserve)
 
 
 class ApiError(Exception):
-    def __init__(self, service, status=None, retry_after=0):
+    def __init__(self, service, status=None, retry_after=0, *, reason=None):
         self.service = service
         self.status = status
         self.retry_after = retry_after
+        self.reason = reason
         super().__init__(f"{service}: HTTP {status}" if status else f"{service}: недоступен")
 
 
@@ -56,8 +64,10 @@ def request(url, service, *, payload=None, data=None, headers=None, timeout=30, 
         except (ValueError, KeyError, TypeError):
             retry_after = 0
         raise ApiError(service, error.code, retry_after) from None
-    except (OSError, URLError, ValueError):
-        raise ApiError(service) from None
+    except (OSError, ValueError) as error:
+        cause = error.reason if isinstance(error, URLError) else error
+        reason = "timeout" if isinstance(cause, TimeoutError) else "invalid_json" if isinstance(error, ValueError) else "connection"
+        raise ApiError(service, reason=reason) from None
 
 
 class Telegram:
@@ -123,25 +133,37 @@ class Telegram:
 
 
 class GigaChat:
-    def __init__(self, team_key, model, base_url=CONTEST_API_BASE):
+    def __init__(self, team_key, model, base_url=CONTEST_API_BASE, *, fallback_model=None):
         self.headers = {"Authorization": f"Bearer {team_key}"}
         self.model = model
         self.base_url = base_url.rstrip("/")
+        self.fallback_model = fallback_model
 
     def complete(self, prompt, context):
         messages = [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
         return self.complete_messages(prompt, messages)
 
-    def complete_messages(self, prompt, messages, *, max_tokens=1500, temperature=0):
+    def complete_messages(self, prompt, messages, *, max_tokens=1500, temperature=0, validate=None):
         payload = {
             "model": self.model,
             "messages": [{"role": "system", "content": prompt}, *messages],
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
-        if self.model == CONTEST_GIGACHAT_MODEL:
+        if self.model == CONTEST_GIGACHAT_MODEL or self.fallback_model:
             payload["response_format"] = {"type": "json_object"}
         endpoint = f"{self.base_url}/chat/completions"
+        if self.fallback_model:
+            try:
+                response = request(endpoint, "GigaChat", headers=self.headers, payload=payload, timeout=10)
+                return self._completion_object(response, validate)
+            except ApiError as error:
+                if error.status not in (None, 404, 408, 500, 502, 503, 504) or error.retry_after:
+                    raise
+            reserve = {**payload, "model": self.fallback_model}
+            response = request(endpoint, "GigaChat", headers=self.headers, payload=reserve, timeout=18)
+            return self._completion_object(response, validate)
+
         deadline = time.monotonic() + 40
         try:
             response = request(endpoint, "GigaChat", headers=self.headers, payload=payload, timeout=40)
@@ -150,6 +172,10 @@ class GigaChat:
             if error.status not in (None, 502, 503, 504) or error.retry_after or remaining < 5:
                 raise
             response = request(endpoint, "GigaChat", headers=self.headers, payload=payload, timeout=remaining)
+        return self._completion_object(response, validate)
+
+    @staticmethod
+    def _completion_object(response, validate):
         try:
             content = response["choices"][0]["message"]["content"].strip()
             if content.startswith("```") and content.endswith("```"):
@@ -158,9 +184,11 @@ class GigaChat:
             # The contest model occasionally appends a closing delimiter after a complete object.
             if not isinstance(value, dict) or content[end:].strip() not in ("", "]", "}"):
                 raise ValueError("Unexpected model response")
+            if validate is not None and not validate(value):
+                raise ValueError("Model response lacks the expected fields")
             return value
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-            raise ApiError("GigaChat") from None
+            raise ApiError("GigaChat", reason="invalid_reply") from None
 
     def transcribe(self, audio):
         boundary = secrets.token_hex(16)

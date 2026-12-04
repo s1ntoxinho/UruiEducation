@@ -2,8 +2,6 @@
 import re
 from datetime import date, timedelta
 
-from .clients import ApiError
-
 CHANGE = re.compile(
     r"(?i)\b(?:добав\w*|созда\w*|запиш\w*|запис\w*|внес\w*|постав\w*|включ\w*|"
     r"перенес\w*|перенос\w*|сдвин\w*|перестав\w*|"
@@ -50,11 +48,8 @@ def _event(calendar, title):
 
 def plan_change(model, request, calendar, today):
     """Returns (answer, change) for the app, or None when the request is not a calendar change."""
-    try:
-        decision = model.complete(PROMPT.replace("{today}", today.isoformat()),
-                                  {"request": request, "events": list(calendar)[:60]})
-    except ApiError:
-        return None
+    decision = model.complete(PROMPT.replace("{today}", today.isoformat()),
+                              {"request": request, "events": list(calendar)[:60]})
     if not isinstance(decision, dict):
         return None
     action = decision.get("action")

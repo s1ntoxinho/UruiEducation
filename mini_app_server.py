@@ -14,7 +14,8 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from assistant_server import DB_PATH, StudyChatHandler
 from bot.calendar_link import calendar_grant
 from bot.clients import (
-    GigaChat, MAX_VOICE_BYTES, configured_chat_model, configured_gigachat_model, configured_lesson_model,
+    GigaChat, MAX_VOICE_BYTES, configured_chat_client, configured_chat_model, configured_gigachat_model,
+    configured_lesson_model,
 )
 from bot.dialogue import SCHEMA as DIALOGUE_SCHEMA, ChatMemory
 from bot.speech import SpeechRecognition
@@ -170,7 +171,7 @@ def make_server(address, token, web_root, db_path, model, *, quiz_model=None, sp
     server.db_write_uri = write_uri
     server.model = model
     server.quiz_model = quiz_model if quiz_model is not None else model
-    server.speech = speech if speech is not None else SpeechRecognition(model)
+    server.speech = speech if speech is not None else SpeechRecognition(model, retry_empty=True)
     return server
 
 
@@ -186,10 +187,12 @@ def main():
     if not db_path.is_file():
         raise SystemExit("Запустите бота с той же базой URUI_DB.")
     model_name = configured_chat_model()
-    model = GigaChat(secret, model_name) if secret else None
+    model = configured_chat_client(secret) if secret else None
     quiz_model = GigaChat(secret, configured_lesson_model()) if secret else None
     port = int(os.environ.get("URUI_MINI_APP_PORT", "8791"))
-    speech = SpeechRecognition(GigaChat(secret, configured_gigachat_model()) if secret else None)
+    speech = SpeechRecognition(
+        GigaChat(secret, configured_gigachat_model()) if secret else None, retry_empty=True
+    )
     with make_server(("127.0.0.1", port), token, web_root, db_path, model,
                      quiz_model=quiz_model, speech=speech) as server:
         print(f"Уруй Mini App · http://127.0.0.1:{port} · {model_name if model else 'GigaChat не настроен'}", flush=True)

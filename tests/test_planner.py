@@ -315,6 +315,31 @@ class PlannerTests(unittest.TestCase):
             model.complete("prompt", {})
         request.assert_called_once()
 
+    @patch("bot.clients.request")
+    def test_chat_uses_reserve_for_timeout_or_invalid_answer_but_not_quota(self, request):
+        from bot.clients import CONTEST_CHAT_MODEL, CONTEST_GIGACHAT_MODEL, configured_chat_client
+        from bot.dialogue import answer_chat
+
+        model = configured_chat_client("test")
+        context = [{"role": "user", "content": "Почему идёт дождь?"}]
+        good = {"choices": [{"message": {"content": '{"answer":"Из облаков выпадают капли."}'}}]}
+        bad = {"choices": [{"message": {"content": '{"answer":""}'}}]}
+        for failure in (ApiError("GigaChat", reason="timeout"), bad):
+            with self.subTest(failure=failure):
+                request.reset_mock()
+                request.side_effect = [failure, good]
+                self.assertEqual(answer_chat(model, context), "Из облаков выпадают капли.")
+                calls = request.call_args_list
+                self.assertEqual([call.kwargs["payload"]["model"] for call in calls],
+                                 [CONTEST_CHAT_MODEL, CONTEST_GIGACHAT_MODEL])
+                self.assertLessEqual(sum(call.kwargs["timeout"] for call in calls), 28)
+        for code in (401, 403, 429):
+            request.reset_mock()
+            request.side_effect = ApiError("GigaChat", code)
+            with self.assertRaises(ApiError):
+                answer_chat(model, context)
+            request.assert_called_once()
+
     def test_new_task_notifications_reach_only_the_assigned_child(self):
         self.send(100, "/give_task Собрать портфель")
         self.send(100, "/deadline 2026-12-04 17:00 Заполнить анкету")

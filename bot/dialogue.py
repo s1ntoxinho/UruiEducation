@@ -216,6 +216,11 @@ def topic_keys(text):
     return {word[:4] for word in words if word not in COMMON_WORDS}
 
 
+def valid_chat_reply(result):
+    answer = result.get("answer") if isinstance(result, dict) else None
+    return isinstance(answer, str) and 0 < len(answer.strip()) <= MESSAGE_LIMIT
+
+
 def answer_chat(model, context, *, role="child", grade=None, notes=(), calendar=()):
     prompt = TUTOR_PROMPT
     if role == "parent":
@@ -228,11 +233,10 @@ def answer_chat(model, context, *, role="child", grade=None, notes=(), calendar=
             payload["calendar"] = list(calendar)
         content = json.dumps(payload, ensure_ascii=False)
         context = [*context[:-1], {"role": "user", "content": content}]
-    result = model.complete_messages(prompt, context, max_tokens=900)
-    answer = result.get("answer") if isinstance(result, dict) else None
-    if not isinstance(answer, str) or not answer.strip() or len(answer) > MESSAGE_LIMIT:
-        raise ApiError("GigaChat")
-    return answer.strip()
+    result = model.complete_messages(prompt, context, max_tokens=900, validate=valid_chat_reply)
+    if not valid_chat_reply(result):
+        raise ApiError("GigaChat", reason="invalid_reply")
+    return result["answer"].strip()
 
 
 class ChatMemory:

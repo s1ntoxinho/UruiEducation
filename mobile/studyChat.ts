@@ -189,6 +189,9 @@ export async function getTutorReply(message: string, history: TutorTurn[], data:
         if (error.error === 'telegram_registration_required') {
           return demo('Сначала нажми «Старт» в чате Уруя и выбери роль. Затем открой приложение снова.');
         }
+        if (error.error === 'provider_rate_limited') {
+          return demo('Достигнут лимит запросов к GigaChat. Попробуй чуть позже. Расписание и домашка доступны.');
+        }
         providerBusy = error.error !== 'not_configured';
       }
     } catch {

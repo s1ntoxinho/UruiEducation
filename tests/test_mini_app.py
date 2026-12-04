@@ -131,6 +131,9 @@ class MiniAppTest(unittest.TestCase):
                     self.assertEqual(request("POST", "/api/study-chat", calendar, learner_headers)[0], 200)
                     model_data = json.loads(model.last_messages[-1]["content"])
                     self.assertEqual(model_data["calendar"], calendar["calendar"])
+                    unrelated = {**calendar, "messages": [{"role": "user", "text": "Объясни, почему идёт дождь."}]}
+                    self.assertEqual(request("POST", "/api/study-chat", unrelated, learner_headers)[0], 200)
+                    self.assertNotIn("calendar", json.loads(model.last_messages[-1]["content"]))
                     tomorrow = (school_today() + timedelta(days=1)).isoformat()
                     model.decision = {"action": "add", "title": "Футбол", "date": tomorrow,
                                       "time": "17:00", "source": "family"}
@@ -158,6 +161,13 @@ class MiniAppTest(unittest.TestCase):
                     self.assertEqual((status, json.loads(result)), (200, {"text": "Проверка речи"}))
                     converter.assert_called_once_with(audio, "audio/mp4", pcm=False)
                     model.transcribe.assert_called_once_with(b"OggSnormalized")
+
+                    wav = b"RIFF\x00\x00\x00\x00WAVE"
+                    model.transcribe.side_effect = ["", "Вопрос по математике"]
+                    with patch("bot.speech.convert_recording", side_effect=[b"OggSoriginal", b"OggSenhanced"]) as converter:
+                        status, result = request("POST", "/api/voice", wav, {**registered, "Content-Type": "audio/wav"})
+                    self.assertEqual((status, json.loads(result)), (200, {"text": "Вопрос по математике"}))
+                    converter.assert_called_with(wav, "audio/wav", pcm=False, normalize=True)
 
                     private_query = {"messages": [{"role": "user", "text": "Погода по координатам 62,034; 129,731?"}]}
                     status, result = request("POST", "/api/study-chat", private_query, registered)

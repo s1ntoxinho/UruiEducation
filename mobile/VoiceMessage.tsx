@@ -7,6 +7,7 @@ import { miniAppHeaders, miniAppOrigin } from './telegramMiniApp';
 import { MotionPressable } from './motion';
 import { Text } from './Typography';
 import { palette as c } from './theme';
+import { startWebVoice } from './webVoice';
 
 export type VoiceClip = { uri: string; duration: number };
 const durationLimit = 119;
@@ -35,6 +36,8 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
   const [status, setStatus] = useState<VoiceStatus>('idle');
   const [clip, setClip] = useState<VoiceClip | null>(null);
   const [error, setError] = useState('');
+  const [webSeconds, setWebSeconds] = useState(0);
+  const webRecording = useRef<Awaited<ReturnType<typeof startWebVoice>> | null>(null);
   const stage = useRef<VoiceStatus>('idle');
   const ownedUri = useRef<string | null>(null);
   const mounted = useRef(true);
@@ -48,6 +51,7 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
       mounted.current = false;
       if (timer.current) clearTimeout(timer.current);
       upload.current?.abort();
+      webRecording.current?.close();
       if (ownedUri.current) releaseVoice(ownedUri.current);
       // The web recorder releases the microphone when it receives the stop event.
       if (Platform.OS === 'web' && stage.current === 'recording' && recorder.isRecording) {
@@ -58,6 +62,12 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
       }
     };
   }, [recorder]);
+
+  useEffect(() => {
+    if (status !== 'recording' || !webRecording.current) return;
+    const clock = setInterval(() => setWebSeconds((Date.now() - startedAt.current) / 1000), 250);
+    return () => clearInterval(clock);
+  }, [status]);
 
   function transition(next: VoiceStatus) {
     stage.current = next;
@@ -70,6 +80,26 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
     setError('');
     try {
       if (Platform.OS === 'web') {
+        if (miniAppOrigin() && typeof AudioContext !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+          const recording = await startWebVoice().catch((failure: unknown) => {
+            if (typeof MediaRecorder === 'undefined' || (failure instanceof Error && failure.name === 'NotAllowedError')) {
+              throw failure;
+            }
+            return null;
+          });
+          if (recording) {
+            if (!mounted.current) {
+              recording.close();
+              return;
+            }
+            webRecording.current = recording;
+            setWebSeconds(0);
+            startedAt.current = Date.now();
+            transition('recording');
+            timer.current = setTimeout(() => { void stop(); }, durationLimit * 1000);
+            return;
+          }
+        }
         if (!globalThis.navigator?.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
           setError(miniAppOrigin()
             ? 'Этот браузер внутри Telegram не предоставляет микрофон.'
@@ -119,9 +149,17 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
     transition('stopping');
     if (timer.current) clearTimeout(timer.current);
     const duration = (Date.now() - startedAt.current) / 1000;
+    const capture = webRecording.current;
+    webRecording.current = null;
     try {
-      await recorder.stop();
-      const uri = recorder.uri;
+      let uri: string | null;
+      if (capture) {
+        const blob = await capture.finish(discard || duration < 0.3);
+        uri = blob ? URL.createObjectURL(blob) : null;
+      } else {
+        await recorder.stop();
+        uri = recorder.uri;
+      }
       if (uri && (!mounted.current || discard || duration < 0.3)) releaseVoice(uri);
       if (!mounted.current) return;
       if (uri && !discard && duration >= 0.3) {
@@ -131,8 +169,8 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
         return;
       }
       if (!discard) setError('Запись слишком короткая. Попробуйте ещё раз.');
-    } catch {
-      if (mounted.current) setError('Не удалось сохранить запись.');
+    } catch (failure) {
+      if (mounted.current) setError(capture && failure instanceof Error ? failure.message : 'Не удалось сохранить запись.');
     } finally {
       void setAudioModeAsync({ allowsRecording: false }).catch(() => {});
     }
@@ -173,7 +211,7 @@ export function useVoiceRecorder(deliver: (text: string, clip: VoiceClip) => voi
     }
   }
 
-  return { status, seconds: durationMillis / 1000, clip, error, start, stop, remove, send };
+  return { status, seconds: webRecording.current ? webSeconds : durationMillis / 1000, clip, error, start, stop, remove, send };
 }
 
 async function transcribeVoice(uri: string, signal: AbortSignal) {
