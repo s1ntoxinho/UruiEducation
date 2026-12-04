@@ -1,0 +1,111 @@
+{
+  "source": "https://edu.gov.ru/press/11820/minprosvescheniya-rossii-napravilo-v-regiony-rekomendacii-po-grafiku-kanikul-v-2026-27-uchebnomu-godu/",
+  "sourceLabel": "Рекомендации Минпросвещения РФ",
+  "vacations": [
+    {
+      "title": "Осенние каникулы",
+      "start": "2026-10-26",
+      "end": "2026-11-03",
+      "quarter": 1
+    },
+    {
+      "title": "Зимние каникулы",
+      "start": "2026-12-31",
+      "end": "2027-01-10",
+      "quarter": 2
+    },
+    {
+      "title": "Дополнительные каникулы",
+      "start": "2027-02-15",
+      "end": "2027-02-21",
+      "grades": [
+        1
+      ]
+    },
+    {
+      "title": "Весенние каникулы",
+      "start": "2027-03-27",
+      "end": "2027-04-04",
+      "quarter": 3
+    },
+    {
+      "title": "Летние каникулы",
+      "start": "2027-05-27",
+      "end": "2027-08-31",
+      "quarter": 4
+    }
+  ],
+  "holidaySource": "https://www.cbr.ru/other/holidays/",
+  "holidays": [
+    {
+      "title": "День народного единства",
+      "start": "2026-11-04",
+      "end": "2026-11-04"
+    },
+    {
+      "title": "Новогодние праздники",
+      "start": "2027-01-01",
+      "end": "2027-01-08"
+    },
+    {
+      "title": "День защитника Отечества",
+      "start": "2027-02-23",
+      "end": "2027-02-23"
+    },
+    {
+      "title": "Международный женский день",
+      "start": "2027-03-08",
+      "end": "2027-03-08"
+    },
+    {
+      "title": "Праздник Весны и Труда",
+      "start": "2027-05-01",
+      "end": "2027-05-01"
+    },
+    {
+      "title": "День Победы",
+      "start": "2027-05-09",
+      "end": "2027-05-09"
+    },
+    {
+      "title": "День России",
+      "start": "2027-06-12",
+      "end": "2027-06-12"
+    }
+  ],
+  "actRules": {
+    "source": "https://yaguo.ru/node/17352",
+    "announcements": "https://max.ru/yaguo_official",
+    "start": "2026-11-05",
+    "end": "2027-08-31",
+    "thresholds": [
+      {
+        "maxGrade": 5,
+        "temperatures": [
+          -45,
+          -44,
+          -43,
+          -42
+        ]
+      },
+      {
+        "maxGrade": 8,
+        "temperatures": [
+          -48,
+          -47,
+          -46,
+          -45
+        ]
+      },
+      {
+        "maxGrade": 11,
+        "temperatures": [
+          -50,
+          -49,
+          -48,
+          -47
+        ]
+      }
+    ]
+  }
+}

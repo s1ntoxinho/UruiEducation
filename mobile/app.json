@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "Уруй",
+    "slug": "urui-ucheba",
+    "version": "0.1.0",
+    "platforms": [
+      "ios",
+      "web"
+    ],
+    "orientation": "portrait",
+    "icon": "./assets/brand/urui-icon.png",
+    "web": {
+      "favicon": "./assets/brand/urui-icon.png"
+    },
+    "ios": {
+      "bundleIdentifier": "dev.uruicode.ucheba"
+    },
+    "plugins": [
+      ["expo-audio", {"microphonePermission": "Разрешите Урую записывать голосовые сообщения."}]
+    ]
+  }
+}
